@@ -7,9 +7,9 @@ const { QueryTypes } = Sequelize;
 const { Op } = Sequelize;
 const auth = require('../middleware/auth');
 const globalAdmin = require('../middleware/globalAdmin');
-const { checkDocumentAccess, buildCompanyFilter } = require('../middleware/documentAccess');
+const { checkDocumentAccess, buildCompanyFilter, requireCompanyAccess } = require('../middleware/documentAccess');
 const { requirePermission, requireManager, requireStaff } = require('../middleware/permissions');
-const { updateNestedSetIndexes, queueNestedSetUpdate } = require('../utils/nestedSet');
+const { getDescendantCompanyIds, hierarchyError } = require('../utils/companyHierarchy');
 const { redis } = require('../config/redis');
 const { logActivity, ActivityType } = require('../services/activityLogger');
 const { canManageRole } = require('../utils/roleHierarchy');
@@ -50,6 +50,7 @@ async function applyCompanyUserAssignments(companyId, assignIds, unassignIds, re
     skipped: requested.length - toAssign.length - toUnassign.length
   };
 }
+
 const router = express.Router();
 
 // Configure multer for file uploads
@@ -79,7 +80,7 @@ const upload = multer({
 });
 
 // Get paginated companies for user assignment (with Redis caching)
-router.get('/for-assignment', auth, async (req, res) => {
+router.get('/for-assignment', auth, requirePermission('COMPANIES_VIEW'), async (req, res) => {
   try {
     const { page = 1, limit = 50, search = '' } = req.query;
     const pageNum = parseInt(page);
@@ -174,7 +175,7 @@ router.get('/for-assignment', auth, async (req, res) => {
 });
 
 // Get paginated parent companies (for Branch/Subsidiary selection)
-router.get('/parents', auth, async (req, res) => {
+router.get('/parents', auth, requirePermission('COMPANIES_VIEW'), async (req, res) => {
   try {
     const { page = 1, limit = 20, search = '' } = req.query;
     const offset = (parseInt(page) - 1) * parseInt(limit);
@@ -652,7 +653,7 @@ router.get('/export', auth, async (req, res) => {
 });
 
 // Get company by ID
-router.get('/:id', auth, checkDocumentAccess, async (req, res) => {
+router.get('/:id', auth, checkDocumentAccess, requireCompanyAccess, async (req, res) => {
   try {
     const company = await Company.findByPk(req.params.id, {
       include: [{
@@ -675,7 +676,12 @@ router.get('/:id', auth, checkDocumentAccess, async (req, res) => {
       return res.status(404).json({ message: 'Company not found' });
     }
     
-    res.json(company);
+    // Children are always within reach of an accessible company; the parent may not be
+    const result = company.toJSON();
+    if (result.parent && req.accessibleCompanyIds !== null && !req.accessibleCompanyIds.includes(result.parent.id)) {
+      result.parent = null;
+    }
+    res.json(result);
   } catch (error) {
     console.error('Error fetching company:', error);
     res.status(500).json({ message: error.message });
@@ -757,22 +763,9 @@ router.post('/', requirePermission('COMPANIES_CREATE'), async (req, res) => {
       return res.status(400).json({ message: 'Type must be CORP, SUB, or BRANCH' });
     }
     
-    // CORP companies cannot have a parent
-    if (type === 'CORP' && parentId) {
-      return res.status(400).json({ message: 'CORP companies cannot have a parent' });
-    }
-    
-    // SUB and BRANCH companies must have a parent
-    if ((type === 'SUB' || type === 'BRANCH') && !parentId) {
-      return res.status(400).json({ message: 'SUB and BRANCH companies must have a parent' });
-    }
-    
-    // Verify parent exists if provided
-    if (parentId) {
-      const parent = await Company.findByPk(parentId);
-      if (!parent) {
-        return res.status(400).json({ message: 'Parent company not found' });
-      }
+    const hierarchyMessage = await hierarchyError(null, type || null, parentId || null);
+    if (hierarchyMessage) {
+      return res.status(400).json({ message: hierarchyMessage });
     }
     
     const companyData = {
@@ -804,9 +797,6 @@ router.post('/', requirePermission('COMPANIES_CREATE'), async (req, res) => {
     const company = await Company.create(companyData);
 
     const userAssignments = await applyCompanyUserAssignments(company.id, assignList.ids, [], req.user.role);
-    
-    // Queue nested set update for background processing (non-blocking)
-    queueNestedSetUpdate();
     
     // Reload with associations
     await company.reload({
@@ -1013,33 +1003,14 @@ router.put('/:id', requirePermission('COMPANIES_EDIT'), async (req, res) => {
       return res.status(400).json({ message: 'Type must be CORP, SUB, or BRANCH' });
     }
     
-    // CORP companies cannot have a parent
-    if (type === 'CORP' && parentId) {
-      return res.status(400).json({ message: 'CORP companies cannot have a parent' });
-    }
-    
-    // Prevent circular references (company cannot be its own parent)
-    if (parentId === company.id) {
-      return res.status(400).json({ message: 'Company cannot be its own parent' });
-    }
-    
-    // Verify parent exists if provided
-    if (parentId) {
-      const parent = await Company.findByPk(parentId);
-      if (!parent) {
-        return res.status(400).json({ message: 'Parent company not found' });
-      }
-      
-      // Prevent setting one of the company's own descendants as its parent
-      // (that would create a cycle). In the nested set model, the proposed
-      // parent is a descendant of this company when its [left, right] interval
-      // is contained within the company's interval. Only reject in that case —
-      // the reverse (company contained within parent) is the normal, valid
-      // relationship of a branch under its corporate parent.
-      if (parent.left && parent.right && company.left && company.right) {
-        if (parent.left >= company.left && parent.right <= company.right) {
-          return res.status(400).json({ message: 'Cannot set a descendant as parent' });
-        }
+    // Check the hierarchy the save would leave behind. Only when it changes,
+    // so older records can still be edited for unrelated fields.
+    const finalType = type !== undefined ? type : company.type;
+    const finalParentId = parentId !== undefined ? (parentId || null) : company.parentId;
+    if (finalType !== company.type || finalParentId !== company.parentId) {
+      const hierarchyMessage = await hierarchyError(company.id, finalType, finalParentId);
+      if (hierarchyMessage) {
+        return res.status(400).json({ message: hierarchyMessage });
       }
     }
     
@@ -1048,7 +1019,7 @@ router.put('/:id', requirePermission('COMPANIES_EDIT'), async (req, res) => {
     if (type !== undefined) company.type = type;
     if (referenceNo !== undefined) company.referenceNo = referenceNo;
     if (code !== undefined) company.code = code;
-    if (parentId !== undefined) company.parentId = parentId;
+    if (parentId !== undefined) company.parentId = finalParentId;
     if (email !== undefined) company.email = email;
     if (globalSystemEmail !== undefined) {
       // Validate comma-separated email addresses
@@ -1087,11 +1058,6 @@ router.put('/:id', requirePermission('COMPANIES_EDIT'), async (req, res) => {
     await company.save();
 
     const userAssignments = await applyCompanyUserAssignments(company.id, assignList.ids, unassignList.ids, req.user.role);
-    
-    // Queue nested set update if parent changed (non-blocking)
-    if (wasMoved) {
-      queueNestedSetUpdate();
-    }
     
     // Determine activity type and log
     let activityType = ActivityType.COMPANY_UPDATED;
@@ -1182,9 +1148,6 @@ router.delete('/purge-all', auth, globalAdmin, async (req, res) => {
       force: true // Hard delete
     });
 
-    // Clear nested set indexes (they'll be recalculated on next import)
-    await sequelize.query('UPDATE companies SET "left" = NULL, "right" = NULL WHERE "left" IS NOT NULL OR "right" IS NOT NULL');
-
     // Log activity
     await logActivity({
       type: ActivityType.COMPANY_DELETED,
@@ -1268,39 +1231,17 @@ router.delete('/:id', requirePermission('COMPANIES_DELETE'), async (req, res) =>
 });
 
 // Get company hierarchy (all descendants)
-router.get('/:id/hierarchy', auth, async (req, res) => {
+router.get('/:id/hierarchy', auth, checkDocumentAccess, requireCompanyAccess, async (req, res) => {
   try {
-    const company = await Company.findByPk(req.params.id);
-    
-    if (!company) {
+    const ids = await getDescendantCompanyIds(req.params.id);
+    if (ids.length === 0) {
       return res.status(404).json({ message: 'Company not found' });
     }
     
-    // If company has nested set indexes, use them for efficient query
-    if (company.left && company.right) {
-      const descendants = await Company.findAll({
-        where: {
-          left: { [Op.gte]: company.left },
-          right: { [Op.lte]: company.right },
-          id: { [Op.ne]: company.id } // Exclude the company itself
-        },
-        order: [['left', 'ASC']]
-      });
-      
-      return res.json(descendants);
-    }
-    
-    // Fallback: recursive query if nested set not initialized
-    const descendants = [];
-    const getChildren = async (parentId) => {
-      const children = await Company.findAll({ where: { parentId } });
-      for (const child of children) {
-        descendants.push(child);
-        await getChildren(child.id);
-      }
-    };
-    
-    await getChildren(company.id);
+    const descendants = await Company.findAll({
+      where: { id: { [Op.in]: ids.filter(id => id !== req.params.id) } },
+      order: [['name', 'ASC']]
+    });
     res.json(descendants);
   } catch (error) {
     console.error('Error fetching company hierarchy:', error);
@@ -1309,7 +1250,7 @@ router.get('/:id/hierarchy', auth, async (req, res) => {
 });
 
 // Get all related companies (ancestors and descendants) in nested structure
-router.get('/:id/relationships', auth, async (req, res) => {
+router.get('/:id/relationships', auth, checkDocumentAccess, requireCompanyAccess, async (req, res) => {
   try {
     const company = await Company.findByPk(req.params.id, {
       include: [{
@@ -1323,10 +1264,12 @@ router.get('/:id/relationships', auth, async (req, res) => {
       return res.status(404).json({ message: 'Company not found' });
     }
     
-    // Get all ancestors (parent chain)
+    // Get all ancestors (parent chain). `seen` stops the walk if the data ever holds a cycle.
+    const seen = new Set([company.id]);
     const ancestors = [];
     let currentParent = company.parent;
-    while (currentParent) {
+    while (currentParent && !seen.has(currentParent.id)) {
+      seen.add(currentParent.id);
       const parentWithParent = await Company.findByPk(currentParent.id, {
         include: [{
           model: Company,
@@ -1347,6 +1290,8 @@ router.get('/:id/relationships', auth, async (req, res) => {
       
       const result = [];
       for (const child of children) {
+        if (seen.has(child.id)) continue;
+        seen.add(child.id);
         const childWithChildren = {
           id: child.id,
           name: child.name,
@@ -1389,14 +1334,16 @@ router.get('/:id/relationships', auth, async (req, res) => {
         sendEmailAsSummary: company.sendEmailAsSummary,
         metadata: company.metadata
       },
-      ancestors: ancestors.map(a => ({
-        id: a.id,
-        name: a.name,
-        type: a.type,
-        referenceNo: a.referenceNo,
-        code: a.code,
-        isActive: a.isActive
-      })),
+      ancestors: ancestors
+        .filter(a => req.accessibleCompanyIds === null || req.accessibleCompanyIds.includes(a.id))
+        .map(a => ({
+          id: a.id,
+          name: a.name,
+          type: a.type,
+          referenceNo: a.referenceNo,
+          code: a.code,
+          isActive: a.isActive
+        })),
       descendants: descendants,
       hasChildren: descendants.length > 0,
       hasParent: ancestors.length > 0
@@ -1408,7 +1355,7 @@ router.get('/:id/relationships', auth, async (req, res) => {
 });
 
 // Get all root companies (CORP companies without parents)
-router.get('/roots/corps', auth, async (req, res) => {
+router.get('/roots/corps', auth, requirePermission('COMPANIES_VIEW'), async (req, res) => {
   try {
     const corps = await Company.findAll({
       where: {
@@ -2513,9 +2460,6 @@ router.post('/import', auth, upload.single('file'), async (req, res) => {
       }
     }
 
-    // Queue nested set update after import (non-blocking)
-    queueNestedSetUpdate();
-
     // Create import transaction record for UNDO capability
     let importTransaction = null;
     if (createdCompanyIds.length > 0 || updatedCompaniesData.length > 0 || createdUserIds.length > 0) {
@@ -2692,9 +2636,6 @@ router.post('/import/:transactionId/undo', auth, async (req, res) => {
       }
     }
 
-    // Queue nested set update after undo (non-blocking)
-    queueNestedSetUpdate();
-
     // Mark transaction as undone
     await importTransaction.update({ status: 'undone' });
 
@@ -2731,7 +2672,7 @@ router.post('/import/:transactionId/undo', auth, async (req, res) => {
 
 // Quick-create a Notification Contact user for a company
 // This is a convenience endpoint for adding email-only contacts from the company modal
-router.post('/:id/notification-contact', auth, async (req, res) => {
+router.post('/:id/notification-contact', auth, requirePermission('COMPANIES_EDIT'), checkDocumentAccess, requireCompanyAccess, async (req, res) => {
   try {
     const { 
       name, 
@@ -2907,7 +2848,7 @@ router.post('/:id/notification-contact', auth, async (req, res) => {
  * Used for bulk email confirmation modal
  * GET /api/companies/:id/assigned-users
  */
-router.get('/:id/assigned-users', auth, async (req, res) => {
+router.get('/:id/assigned-users', auth, requirePermission('COMPANIES_VIEW'), checkDocumentAccess, requireCompanyAccess, async (req, res) => {
   try {
     const company = await Company.findByPk(req.params.id, {
       include: [{
@@ -3045,7 +2986,7 @@ router.get('/:id/user-assignments', requirePermission('COMPANIES_EDIT'), async (
  * Used for displaying count in Companies table
  * GET /api/companies/:id/assigned-users-count
  */
-router.get('/:id/assigned-users-count', auth, async (req, res) => {
+router.get('/:id/assigned-users-count', auth, requirePermission('COMPANIES_VIEW'), checkDocumentAccess, requireCompanyAccess, async (req, res) => {
   try {
     const company = await Company.findByPk(req.params.id);
     

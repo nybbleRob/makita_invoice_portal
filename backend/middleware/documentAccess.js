@@ -1,6 +1,6 @@
 const { User, Company } = require('../models');
 const { Op } = require('sequelize').Sequelize;
-const { getAccessibleCompanyIds, getDescendantCompanyIds } = require('../utils/companyHierarchy');
+const { getDescendantCompanyIds } = require('../utils/companyHierarchy');
 
 /**
  * Middleware to check if user has access to view documents (invoices, credit notes, statements)
@@ -68,8 +68,8 @@ const checkDocumentAccess = async (req, res, next) => {
       // Get all assigned company IDs
       const assignedCompanyIds = userWithCompanies.companies.map(c => c.id);
       
-      // Get accessible company IDs using hierarchy rules
-      accessibleCompanyIds = await getAccessibleCompanyIds(assignedCompanyIds);
+      // Each assigned company plus everything below it
+      accessibleCompanyIds = await getDescendantCompanyIds(assignedCompanyIds);
     }
     
     // Store accessible company IDs in request for filtering
@@ -118,8 +118,42 @@ const buildCompanyFilter = (accessibleCompanyIds) => {
   };
 };
 
+/**
+ * Applies a list route's ?companyId= / ?companyIds= filter on top of
+ * buildCompanyFilter. The requested companies are expanded to their
+ * descendants and then intersected with what the user may access, so a
+ * filter can only ever narrow the results, never widen them.
+ */
+const applyRequestedCompanyFilter = async (whereConditions, accessibleCompanyIds, { companyId, companyIds }) => {
+  const raw = companyIds
+    ? (Array.isArray(companyIds) ? companyIds : String(companyIds).split(','))
+    : [].concat(companyId || []);
+  const requested = raw.map(id => String(id).trim()).filter(Boolean);
+  if (requested.length === 0) return;
+
+  let ids = await getDescendantCompanyIds(requested);
+  if (accessibleCompanyIds !== null) {
+    const allowed = new Set(accessibleCompanyIds);
+    ids = ids.filter(id => allowed.has(id));
+  }
+  whereConditions.companyId = { [Op.in]: ids };
+};
+
+/**
+ * Route guard for /:id company endpoints. Runs after checkDocumentAccess and
+ * 404s a company the user cannot access, so its existence is not confirmed.
+ */
+const requireCompanyAccess = (req, res, next) => {
+  if (req.accessibleCompanyIds !== null && !req.accessibleCompanyIds.includes(req.params.id)) {
+    return res.status(404).json({ message: 'Company not found' });
+  }
+  next();
+};
+
 module.exports = {
   checkDocumentAccess,
-  buildCompanyFilter
+  buildCompanyFilter,
+  applyRequestedCompanyFilter,
+  requireCompanyAccess
 };
 

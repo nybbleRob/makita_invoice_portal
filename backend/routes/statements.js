@@ -9,8 +9,7 @@ const { Statement, Company, File, Sequelize, Settings } = require('../models');
 const { calculateStatementRetentionDates } = require('../utils/documentRetention');
 const { Op } = Sequelize;
 const auth = require('../middleware/auth');
-const { checkDocumentAccess, buildCompanyFilter } = require('../middleware/documentAccess');
-const { getDescendantCompanyIds } = require('../utils/companyHierarchy');
+const { checkDocumentAccess, buildCompanyFilter, applyRequestedCompanyFilter } = require('../middleware/documentAccess');
 const { logActivity, ActivityType } = require('../services/activityLogger');
 const { requirePermission } = require('../middleware/permissions');
 const { invoiceImportQueue, statementGenerateQueue } = require('../config/queue');
@@ -167,28 +166,8 @@ router.get('/', async (req, res) => {
     
     const whereConditions = buildCompanyFilter(req.accessibleCompanyIds);
     
-    // Company filter - support both single and multiple IDs
-    // IMPORTANT: Expand parent company IDs to include all descendants (branches)
-    if (companyIds) {
-      // Handle comma-separated string or array
-      const ids = Array.isArray(companyIds) ? companyIds : companyIds.split(',').map(id => id.trim()).filter(id => id);
-      if (ids.length > 0) {
-        // Expand each company ID to include its descendants (for parent companies)
-        const expandedIds = new Set();
-        for (const id of ids) {
-          expandedIds.add(id);
-          const descendants = await getDescendantCompanyIds(id, false);
-          descendants.forEach(d => expandedIds.add(d));
-        }
-        whereConditions.companyId = { [Op.in]: Array.from(expandedIds) };
-      }
-    } else if (companyId) {
-      // Single company ID - also expand to include descendants
-      const expandedIds = new Set([companyId]);
-      const descendants = await getDescendantCompanyIds(companyId, false);
-      descendants.forEach(d => expandedIds.add(d));
-      whereConditions.companyId = { [Op.in]: Array.from(expandedIds) };
-    }
+    // Company filter: narrows within the user's access, never widens it
+    await applyRequestedCompanyFilter(whereConditions, req.accessibleCompanyIds, { companyId, companyIds });
     
     // Document status filter (ready_new, viewed, downloaded, queried, review) - same as invoices/credit notes
     if (status && status !== 'all') {

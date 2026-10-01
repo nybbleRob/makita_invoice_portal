@@ -1,164 +1,59 @@
 /**
  * Company Hierarchy Utilities
  * Handles recursive company hierarchy queries for document access control
- * 
+ *
  * IMPORTANT: Documents are assigned to companies using account number (referenceNo)
  * during import/parsing. The invoice.companyId links to the company.
  */
 
-const { Company } = require('../models');
-const { Op } = require('sequelize').Sequelize;
+const { sequelize, Company } = require('../models');
+const { QueryTypes } = require('sequelize');
 
 /**
- * Get all descendant company IDs for a given company (recursive)
- * Uses nested set indexes if available for efficiency, otherwise falls back to recursive query
- * 
- * @param {string} companyId - UUID of the company
- * @param {boolean} includeSelf - Whether to include the company itself in results
- * @returns {Promise<string[]>} Array of company IDs (descendants)
+ * The given companies plus every company below them. Walks the live parentId
+ * links, so a moved company or a new branch counts from the moment it is
+ * saved. UNION (not UNION ALL) ends the walk even if the data holds a cycle.
+ *
+ * @param {string|string[]} companyIds - UUID or UUIDs of the starting companies
+ * @returns {Promise<string[]>} The starting companies that exist, plus all their descendants
  */
-async function getDescendantCompanyIds(companyId, includeSelf = false) {
-  const company = await Company.findByPk(companyId, {
-    attributes: ['id', 'left', 'right']
-  });
-  
-  if (!company) {
+async function getDescendantCompanyIds(companyIds) {
+  const ids = [].concat(companyIds).filter(Boolean);
+  if (ids.length === 0) {
     return [];
   }
-  
-  const descendantIds = [];
-  
-  // If company has nested set indexes, use them for efficient query
-  if (company.left !== null && company.right !== null) {
-    const whereCondition = {
-      left: { [Op.gte]: company.left },
-      right: { [Op.lte]: company.right }
-    };
-    
-    if (!includeSelf) {
-      whereCondition.id = { [Op.ne]: company.id };
-    }
-    
-    const descendants = await Company.findAll({
-      where: whereCondition,
-      attributes: ['id']
-    });
-    
-    return descendants.map(d => d.id);
-  }
-  
-  // Fallback: recursive query if nested set not initialized
-  const getChildrenRecursive = async (parentId) => {
-    const children = await Company.findAll({
-      where: { parentId },
-      attributes: ['id']
-    });
-    
-    for (const child of children) {
-      if (!descendantIds.includes(child.id)) {
-        descendantIds.push(child.id);
-      }
-      // Recursively get children of children
-      const grandChildren = await getChildrenRecursive(child.id);
-      grandChildren.forEach(gcId => {
-        if (!descendantIds.includes(gcId)) {
-          descendantIds.push(gcId);
-        }
-      });
-    }
-    
-    return children.map(c => c.id);
-  };
-  
-  await getChildrenRecursive(companyId);
-  
-  if (includeSelf) {
-    if (!descendantIds.includes(companyId)) {
-      descendantIds.push(companyId);
-    }
-  }
-  
-  return descendantIds;
+
+  const rows = await sequelize.query(`
+    WITH RECURSIVE tree AS (
+      SELECT id FROM companies WHERE id IN (:ids)
+      UNION
+      SELECT c.id FROM companies c JOIN tree t ON c."parentId" = t.id
+    )
+    SELECT id FROM tree
+  `, { replacements: { ids }, type: QueryTypes.SELECT });
+
+  return rows.map(r => r.id);
 }
 
-/**
- * Check if a company has children (any descendants)
- * 
- * @param {string} companyId - UUID of the company
- * @returns {Promise<boolean>} True if company has children, false otherwise
- */
-async function hasChildren(companyId) {
-  const company = await Company.findByPk(companyId, {
-    attributes: ['id', 'left', 'right']
-  });
-  
-  if (!company) {
-    return false;
-  }
-  
-  // Use nested set if available
-  if (company.left !== null && company.right !== null) {
-    const count = await Company.count({
-      where: {
-        left: { [Op.gte]: company.left },
-        right: { [Op.lte]: company.right },
-        id: { [Op.ne]: company.id }
-      }
-    });
-    return count > 0;
-  }
-  
-  // Fallback: check for direct children
-  const children = await Company.count({
-    where: { parentId: companyId }
-  });
-  
-  if (children > 0) {
-    return true;
-  }
-  
-  // Check recursively if any descendants exist
-  const descendants = await getDescendantCompanyIds(companyId, false);
-  return descendants.length > 0;
-}
+// The hierarchy rules the Add/Edit forms follow, checked against the record
+// as it will be saved: CORP is a root, SUB and BRANCH sit under a CORP or SUB,
+// and nothing may sit under itself or one of its own descendants. Returns an
+// error message, or null when the hierarchy is valid.
+async function hierarchyError(companyId, type, parentId) {
+  if (type === 'CORP' && parentId) return 'CORP companies cannot have a parent';
+  if ((type === 'SUB' || type === 'BRANCH') && !parentId) return 'SUB and BRANCH companies must have a parent';
+  if (!parentId) return null;
 
-/**
- * Get accessible company IDs for a user based on their assigned companies
- * Rules:
- * - If company has children: user sees own company + all descendants
- * - If company has no children (branch): user sees only own company
- * 
- * @param {string[]} assignedCompanyIds - Array of company IDs the user is assigned to
- * @returns {Promise<string[]>} Array of all accessible company IDs
- */
-async function getAccessibleCompanyIds(assignedCompanyIds) {
-  if (!assignedCompanyIds || assignedCompanyIds.length === 0) {
-    return [];
+  const parent = await Company.findByPk(parentId, { attributes: ['id', 'type'] });
+  if (!parent) return 'Parent company not found';
+  if (parent.type !== 'CORP' && parent.type !== 'SUB') return 'Parent must be a CORP or SUB company';
+  if (companyId && (await getDescendantCompanyIds(companyId)).includes(parentId)) {
+    return 'A company cannot be placed under itself or one of its own descendants';
   }
-  
-  const accessibleIds = new Set();
-  
-  for (const companyId of assignedCompanyIds) {
-    // Always include the assigned company itself
-    accessibleIds.add(companyId);
-    
-    // Check if this company has children
-    const hasDescendants = await hasChildren(companyId);
-    
-    if (hasDescendants) {
-      // Company has children - get all descendants
-      const descendants = await getDescendantCompanyIds(companyId, false);
-      descendants.forEach(id => accessibleIds.add(id));
-    }
-    // If no children, it's a branch - only see own (already added above)
-  }
-  
-  return Array.from(accessibleIds);
+  return null;
 }
 
 module.exports = {
   getDescendantCompanyIds,
-  hasChildren,
-  getAccessibleCompanyIds
+  hierarchyError
 };
-
