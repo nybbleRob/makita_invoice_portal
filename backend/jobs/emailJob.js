@@ -273,6 +273,10 @@ async function processEmailJob(job) {
   const recipients = Array.isArray(to) ? to : [to];
   const ccRecipients = cc ? (Array.isArray(cc) ? cc : [cc]) : [];
   const isBatch = recipients.length > 1 || ccRecipients.length > 0;
+  // Name the recipients and document numbers so the activity log search finds them
+  const recipientDisplay = recipients.join(', ');
+  const docNumbers = [].concat(metadata?.documentNumbers || metadata?.documentNumber || []);
+  const docRef = docNumbers.length ? ` (${docNumbers.join(', ')})` : '';
   
   // Debug: log provider from job settings to trace email routing issues
   console.log(`[EmailJob ${job.id}] Settings provider: ${settings?.emailProvider?.provider || 'NOT SET IN JOB DATA'}`);
@@ -359,13 +363,12 @@ async function processEmailJob(job) {
     }
 
     // Log to Activity Logs (visible at /activity-logs)
-    const recipientDisplay = isBatch ? `${recipients.length} recipients` : recipients[0];
     await logActivity({
       type: ActivityType.EMAIL_SENT,
       userId: metadata?.userId || null,
       userEmail: metadata?.userEmail || 'system',
       userRole: metadata?.userRole || null,
-      action: `Email sent to ${recipientDisplay}: "${subject}"`,
+      action: `Email sent to ${recipientDisplay}: "${subject}"${docRef}`,
       details: {
         emailLogId: emailLogId || null,
         to: isBatch ? recipients : recipients[0],
@@ -411,9 +414,6 @@ async function processEmailJob(job) {
     // Classify the error
     const { type, code } = classifySmtpError(error);
     
-    // Define recipient display for error logging
-    const recipientDisplay = isBatch ? `${recipients.length} recipients` : recipients[0];
-    
     // Clean log (no body, just classification)
     console.error(`❌ [${job.id}] FAILED to=${recipientDisplay} code=${code} type=${type} msg="${error.message}"`);
     
@@ -435,7 +435,7 @@ async function processEmailJob(job) {
         userId: metadata?.userId || null,
         userEmail: metadata?.userEmail || 'system',
         userRole: metadata?.userRole || null,
-        action: `Email permanently failed to ${recipientDisplay}: "${subject}"`,
+        action: `Email permanently failed to ${recipientDisplay}: "${subject}"${docRef}`,
         details: {
           emailLogId: emailLogId || null,
           to: isBatch ? recipients : recipients[0],

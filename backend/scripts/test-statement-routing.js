@@ -380,6 +380,55 @@ ok('getNotificationRecipients excludes invoice-only opted-in users for statement
   });
 });
 
+// ===========================================================================
+// Summary mode must still carry attachments for recipients who opted in
+// (Wessex 67301, Dec 2026: both ticked, summaries went out with no PDF).
+// ===========================================================================
+ok('summary emails attach the invoice for recipients who opted in', async () => {
+  const fs = require('fs');
+  const os = require('os');
+  const pdf = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'notify-')), 'inv.pdf');
+  fs.writeFileSync(pdf, '%PDF-1.4');
+
+  const base = { role: 'notification_contact', isActive: true, sendInvoiceEmail: true, sendEmailAsSummary: true };
+  const users = [
+    { ...base, id: 'u-att', name: 'Att', email: 'att@example.com', sendInvoiceAttachment: true },
+    { ...base, id: 'u-none', name: 'None', email: 'none@example.com', sendInvoiceAttachment: false }
+  ];
+  const company = { id: 'br-1', name: 'Branch', parentId: null, primaryContact: null, sendInvoiceEmail: false, sendInvoiceAttachment: false, sendEmailAsSummary: false };
+  const sent = [];
+
+  const stubs = {
+    [path.join('models', 'index.js')]: {
+      User: makeUserStore(users),
+      UserCompany: {},
+      Company: { findByPk: async () => company },
+      Settings: { getSettings: async () => ({}) },
+      sequelize: {}
+    },
+    [path.join('utils', 'emailQueue.js')]: { queueEmail: async (e) => { sent.push(e); return { job: { id: 'mock' } }; } },
+    [path.join('utils', 'tablerEmailRenderer.js')]: { renderTemplate: () => '<html></html>', formatDate: String, formatCurrency: String },
+    [path.join('utils', 'urlConfig.js')]: { getFrontendUrl: () => 'https://portal.test' },
+    sequelize: { Op: new Proxy({}, { get: (_t, p) => Symbol.for(`Op.${String(p)}`) }) }
+  };
+
+  await withMockedRequires(stubs, async () => {
+    delete require.cache[require.resolve('../services/documentNotificationService')];
+    const svc = require('../services/documentNotificationService');
+    await svc.queueDocumentNotifications({
+      companyId: 'br-1', companyName: 'Branch', importId: 'imp-1',
+      invoices: [{ id: 'inv-1', invoiceNumber: '6061497', fileUrl: pdf }]
+    });
+  });
+
+  assert.strictEqual(sent.length, 2, 'one summary per attachment preference');
+  const withAtt = sent.find(e => e.to.includes('att@example.com'));
+  const without = sent.find(e => e.to.includes('none@example.com'));
+  assert.deepStrictEqual(withAtt.attachments.map(a => a.path), [pdf]);
+  assert.strictEqual(without.attachments, undefined);
+  assert.deepStrictEqual(withAtt.metadata.documentNumbers, ['6061497']);
+});
+
 runTests().then(() => {
   if (failures > 0) {
     console.log(`\n${failures} test(s) failed.`);

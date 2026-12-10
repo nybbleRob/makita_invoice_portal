@@ -340,11 +340,18 @@ async function queueDocumentNotifications(options) {
     }
   }
   
-  // Queue batch summary email if recipients exist
-  if (summaryRecipients.length > 0) {
+  // Queue one summary email per attachment preference, so a recipient who
+  // asked for attachments gets them even in summary mode.
+  const summaryGroups = new Map();
+  for (const r of summaryRecipients) {
+    const key = `${!!r.sendAttachment}|${!!r.sendPdfAttachment}|${!!r.sendXlsAttachment}`;
+    if (!summaryGroups.has(key)) summaryGroups.set(key, []);
+    summaryGroups.get(key).push(r);
+  }
+  for (const group of summaryGroups.values()) {
     try {
       const summaryEmail = await queueBatchSummaryEmail({
-        recipients: summaryRecipients,
+        recipients: group,
         companyName,
         companyId,
         importId,
@@ -420,6 +427,52 @@ async function queueDocumentNotifications(options) {
 }
 
 /**
+ * Files to attach for one document, per the recipient's preferences.
+ * Statements attach PDF and/or XLS independently; invoices and credit notes
+ * attach their single file when sendAttachment is on.
+ */
+function buildAttachments(recipient, document, documentType) {
+  const fs = require('fs');
+  const path = require('path');
+  const attachments = [];
+
+  if (documentType === 'statement') {
+    if (recipient.sendPdfAttachment) {
+      const pdfPath = document.pdfFileUrl ||
+        (document.fileUrl && document.fileUrl.toLowerCase().endsWith('.pdf') ? document.fileUrl : null);
+      if (pdfPath && fs.existsSync(pdfPath)) {
+        attachments.push({ filename: path.basename(pdfPath), path: pdfPath });
+      } else if (pdfPath) {
+        console.warn(`[NotificationService] Recipient ${recipient.email} opted in for PDF but file is missing: ${pdfPath}`);
+      }
+    }
+    if (recipient.sendXlsAttachment) {
+      const xlsPath = document.xlsFileUrl ||
+        (document.fileUrl && (document.fileUrl.toLowerCase().endsWith('.xls') || document.fileUrl.toLowerCase().endsWith('.xlsx'))
+          ? document.fileUrl
+          : null);
+      if (xlsPath && fs.existsSync(xlsPath)) {
+        attachments.push({ filename: path.basename(xlsPath), path: xlsPath });
+      } else if (xlsPath) {
+        console.warn(`[NotificationService] Recipient ${recipient.email} opted in for XLS but file is missing: ${xlsPath}`);
+      }
+    }
+    console.log(`[NotificationService] Statement attachment plan for ${recipient.email}: pdf=${recipient.sendPdfAttachment ? 'yes' : 'no'}, xls=${recipient.sendXlsAttachment ? 'yes' : 'no'}, attached=${attachments.length}`);
+  } else if (recipient.sendAttachment && document.fileUrl) {
+    if (fs.existsSync(document.fileUrl)) {
+      attachments.push({
+        filename: document.originalName || path.basename(document.fileUrl),
+        path: document.fileUrl
+      });
+    } else {
+      console.warn(`[NotificationService] Recipient ${recipient.email} opted in for attachment but file is missing: ${document.fileUrl}`);
+    }
+  }
+
+  return attachments;
+}
+
+/**
  * Queue a batch summary email for multiple recipients (Office 365 optimization)
  * @param {Object} options - Batch summary email options
  * @returns {Promise<Object>} Queue result
@@ -464,14 +517,22 @@ async function queueBatchSummaryEmail(options) {
   }, settings);
   
   const subject = `Document Summary - ${totalDocuments} new document${totalDocuments > 1 ? 's' : ''} available`;
-  
+
   // Get recipient emails
   const recipientEmails = recipients.map(r => r.email);
-  
+
+  // Every recipient in this batch shares one attachment preference (grouped by the caller)
+  const attachments = [
+    ...invoices.flatMap(d => buildAttachments(recipients[0], d, 'invoice')),
+    ...creditNotes.flatMap(d => buildAttachments(recipients[0], d, 'credit_note')),
+    ...statements.flatMap(d => buildAttachments(recipients[0], d, 'statement'))
+  ];
+
   const result = await queueEmail({
     to: recipientEmails, // Array for batch
     subject,
     html,
+    attachments: attachments.length > 0 ? attachments : undefined,
     templateName: 'document_upload_summary',
     metadata: {
       userId: triggeredByUserId || null,
@@ -493,7 +554,10 @@ async function queueBatchSummaryEmail(options) {
       invoiceIds: invoices.map(d => d.id).filter(Boolean),
       creditNoteIds: creditNotes.map(d => d.id).filter(Boolean),
       statementIds: statements.map(d => d.id).filter(Boolean),
-      recipientCount: recipients.length
+      documentNumbers: [...invoices, ...creditNotes, ...statements]
+        .map(d => d.invoiceNumber || d.creditNoteNumber || d.statementNumber).filter(Boolean),
+      recipientCount: recipients.length,
+      attachmentCount: attachments.length
     }
   });
   
@@ -692,43 +756,7 @@ async function queueIndividualEmail(options) {
   // Get retention period for disclaimer
   const retentionDays = settings?.documentRetentionPeriod || 30;
   
-  // Build attachments. For statements, attach PDF and/or XLS independently
-  // based on the recipient's per-format toggles. For invoices/credit notes the
-  // single sendAttachment toggle controls a single file (unchanged).
-  const fs = require('fs');
-  const path = require('path');
-  const attachments = [];
-
-  if (documentType === 'statement') {
-    if (recipient.sendPdfAttachment) {
-      const pdfPath = document.pdfFileUrl ||
-        (document.fileUrl && document.fileUrl.toLowerCase().endsWith('.pdf') ? document.fileUrl : null);
-      if (pdfPath && fs.existsSync(pdfPath)) {
-        attachments.push({ filename: path.basename(pdfPath), path: pdfPath });
-      } else if (pdfPath) {
-        console.warn(`[NotificationService] Recipient ${recipient.email} opted in for PDF but file is missing: ${pdfPath}`);
-      }
-    }
-    if (recipient.sendXlsAttachment) {
-      const xlsPath = document.xlsFileUrl ||
-        (document.fileUrl && (document.fileUrl.toLowerCase().endsWith('.xls') || document.fileUrl.toLowerCase().endsWith('.xlsx'))
-          ? document.fileUrl
-          : null);
-      if (xlsPath && fs.existsSync(xlsPath)) {
-        attachments.push({ filename: path.basename(xlsPath), path: xlsPath });
-      } else if (xlsPath) {
-        console.warn(`[NotificationService] Recipient ${recipient.email} opted in for XLS but file is missing: ${xlsPath}`);
-      }
-    }
-    console.log(`[NotificationService] Statement attachment plan for ${recipient.email}: pdf=${recipient.sendPdfAttachment ? 'yes' : 'no'}, xls=${recipient.sendXlsAttachment ? 'yes' : 'no'}, attached=${attachments.length}`);
-  } else if (recipient.sendAttachment && document.fileUrl) {
-    if (fs.existsSync(document.fileUrl)) {
-      attachments.push({
-        filename: document.originalName || path.basename(document.fileUrl),
-        path: document.fileUrl
-      });
-    }
-  }
+  const attachments = buildAttachments(recipient, document, documentType);
 
   // Render using Tabler template
   const html = renderTemplate('document-notification', {
