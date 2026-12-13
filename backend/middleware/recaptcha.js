@@ -128,12 +128,14 @@ const recaptchaMiddleware = (options = {}) => {
       
       if (!verification.success) {
         const errorCodes = verification['error-codes'] || [];
-        console.warn('reCAPTCHA verification failed. Google error-codes:', errorCodes.length ? errorCodes.join(', ') : 'Unknown error');
+        console.warn(`reCAPTCHA verification failed. Google error-codes: ${errorCodes.join(', ') || 'Unknown error'} | email: ${req.body.email || 'unknown'} | ip: ${req.ip}`);
         if (errorCodes.length) {
           console.warn('  Common fixes: RECAPTCHA_SECRET_KEY must match your reCAPTCHA v3 secret; token may be expired (refresh page). Set RECAPTCHA_ENABLED=false to disable.');
         }
+        // Usually a page loaded before a deploy (old site key: "invalid-keys")
+        // or an expired token. Pages show this text as is, old builds included.
         return res.status(400).json({ 
-          message: 'reCAPTCHA verification failed. Please try again.',
+          message: 'reCAPTCHA verification failed. Please refresh the page and try again.',
           recaptchaFailed: true
         });
       }
