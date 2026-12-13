@@ -9,49 +9,8 @@ const recaptchaMiddleware = require('../middleware/recaptcha');
 const { rateLimiters } = require('../middleware/rateLimiter');
 const router = express.Router();
 
-// Register
-router.post('/register', async (req, res) => {
-  try {
-    const { name, email, password } = req.body;
-
-    // Check if user exists
-    const existingUser = await User.findOne({ where: { email: email.toLowerCase().trim() } });
-    if (existingUser) {
-      return res.status(400).json({ message: 'User already exists' });
-    }
-
-    // Create user — role is always external_user on self-registration
-    const user = await User.create({
-      name,
-      email: email.toLowerCase().trim(),
-      password,
-      role: 'external_user'
-    });
-
-    // Generate token (expiration configurable via environment)
-    const token = jwt.sign(
-      { userId: user.id, role: user.role },
-      process.env.JWT_SECRET,
-      { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
-    );
-
-    res.status(201).json({
-      message: 'User created successfully',
-      token,
-      user: {
-        id: user.id,
-        name: user.name,
-        email: user.email,
-        role: user.role
-      }
-    });
-  } catch (error) {
-    res.status(500).json({ message: error.message });
-  }
-});
-
 // Login
-router.post('/login', recaptchaMiddleware({ minScore: 0.3 }), async (req, res) => {
+router.post('/login', recaptchaMiddleware({ minScore: 0.3, skipWith2FA: true }), async (req, res) => {
   try {
     const { email, password } = req.body;
 

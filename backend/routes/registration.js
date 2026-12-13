@@ -183,31 +183,5 @@ router.post('/submit', recaptchaMiddleware({ minScore: 0.5 }), async (req, res) 
   }
 });
 
-// Get pending registration by ID (for review page)
-router.get('/:id', async (req, res) => {
-  try {
-    const registration = await PendingRegistration.findByPk(req.params.id, {
-      include: [{
-        model: User,
-        as: 'reviewedBy',
-        attributes: ['id', 'name', 'email']
-      }, {
-        model: User,
-        as: 'createdUser',
-        attributes: ['id', 'name', 'email']
-      }]
-    });
-    
-    if (!registration) {
-      return res.status(404).json({ message: 'Registration not found' });
-    }
-    
-    res.json(registration);
-  } catch (error) {
-    console.error('Error fetching registration:', error);
-    res.status(500).json({ message: error.message });
-  }
-});
-
 module.exports = router;
 

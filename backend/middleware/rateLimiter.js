@@ -171,9 +171,9 @@ const rateLimiters = {
     windowMs: 60 * 60 * 1000, // 1 hour
     max: 5, // 5 registration attempts per hour
     message: 'Too many registration attempts, please try again later.',
-    keyGenerator: (req) => {
-      return req.body?.email || req.ip || 'unknown';
-    },
+    // Per IP, not per email: keyed by email, a script just changes the address
+    // each time and never hits the limit.
+    keyGenerator: (req) => req.ip || 'unknown',
   }),
 
   // Rate limiter for 2FA

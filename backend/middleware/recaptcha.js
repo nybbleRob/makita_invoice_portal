@@ -76,12 +76,14 @@ function verifyRecaptchaToken(token, secretKey) {
  * @param {Object} options - Middleware options
  * @param {number} options.minScore - Minimum score threshold (default: 0.5)
  * @param {boolean} options.skipInDevelopment - Skip verification in development if keys not set (default: true)
+ * @param {boolean} options.skipWith2FA - Skip when the body carries a 2FA code (login only; default: false)
  * @returns {Function} Express middleware
  */
 const recaptchaMiddleware = (options = {}) => {
   const {
     minScore = 0.5,
-    skipInDevelopment = true
+    skipInDevelopment = true,
+    skipWith2FA = false
   } = options;
   
   return async (req, res, next) => {
@@ -100,9 +102,9 @@ const recaptchaMiddleware = (options = {}) => {
         return next();
       }
       
-      // Skip reCAPTCHA if 2FA code is present (user already passed reCAPTCHA on initial login)
-      // This prevents requiring reCAPTCHA twice in the same login flow
-      if (req.body.twoFactorCode) {
+      // Login's second step (the 2FA code) re-posts the password without a fresh
+      // token. Only login opts in: anywhere else a body field must not bypass this.
+      if (skipWith2FA && req.body.twoFactorCode) {
         console.log('⚠️  reCAPTCHA verification skipped - 2FA code present (already verified on initial login)');
         return next();
       }
