@@ -316,6 +316,9 @@ if (process.env.TRUST_PROXY) {
   console.log(`✅ trust proxy enabled: ${trustProxy}`);
 }
 
+// Refuse banned addresses before anything else runs (BLOCKED_IPS in .env).
+app.use(require('./middleware/ipBlock')());
+
 // Security middleware - Helmet for comprehensive security headers
 app.use(helmet({
   contentSecurityPolicy: {
