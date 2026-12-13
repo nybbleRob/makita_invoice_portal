@@ -1,0 +1,9 @@
+# Private company portal: not for search results or AI training.
+# Google and Bing may fetch pages only to read their noindex tag and drop
+# them from results; every other crawler, AI crawlers included, is refused.
+User-agent: Googlebot
+User-agent: Bingbot
+Disallow:
+
+User-agent: *
+Disallow: /
