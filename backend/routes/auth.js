@@ -10,7 +10,7 @@ const { rateLimiters } = require('../middleware/rateLimiter');
 const router = express.Router();
 
 // Login
-router.post('/login', recaptchaMiddleware({ minScore: 0.3, skipWith2FA: true }), async (req, res) => {
+router.post('/login', recaptchaMiddleware({ minScore: 0.1, skipWith2FA: true }), async (req, res) => {
   try {
     const { email, password } = req.body;
 
@@ -386,7 +386,7 @@ router.get('/me', auth, async (req, res) => {
 });
 
 // Forgot password - Request password reset
-router.post('/forgot-password', recaptchaMiddleware({ minScore: 0.3 }), async (req, res) => {
+router.post('/forgot-password', recaptchaMiddleware({ minScore: 0.1 }), async (req, res) => {
   try {
     const { email } = req.body;
 

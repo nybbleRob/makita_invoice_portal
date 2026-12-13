@@ -74,14 +74,18 @@ function verifyRecaptchaToken(token, secretKey) {
 /**
  * reCAPTCHA verification middleware
  * @param {Object} options - Middleware options
- * @param {number} options.minScore - Minimum score threshold (default: 0.5)
+ * @param {number} options.minScore - Minimum score threshold (default: 0.1)
  * @param {boolean} options.skipInDevelopment - Skip verification in development if keys not set (default: true)
  * @param {boolean} options.skipWith2FA - Skip when the body carries a 2FA code (login only; default: false)
  * @returns {Function} Express middleware
  */
 const recaptchaMiddleware = (options = {}) => {
   const {
-    minScore = 0.5,
+    // v3 scored Rob's own logins 0.1 and real customers 0.3 (Feb-Mar 2026)
+    // while headless Chrome scored 0.9, so the score does not separate people
+    // from bots here. What stops scripts is needing a valid token from the
+    // real page; routes pass 0.1 so the score never turns a person away.
+    minScore = 0.1,
     skipInDevelopment = true,
     skipWith2FA = false
   } = options;

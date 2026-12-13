@@ -19,7 +19,7 @@ router.get('/form-config', async (req, res) => {
 });
 
 // Submit registration (public)
-router.post('/submit', recaptchaMiddleware({ minScore: 0.5 }), async (req, res) => {
+router.post('/submit', recaptchaMiddleware({ minScore: 0.1 }), async (req, res) => {
   try {
     const { firstName, lastName, companyName, accountNumber, email } = req.body;
     

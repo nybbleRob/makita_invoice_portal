@@ -1,9 +1,10 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { useSettings } from '../context/SettingsContext';
 import api, { API_BASE_URL } from '../services/api';
 import toast from '../utils/toast';
 import PageTitle from '../components/PageTitle';
+import { getRecaptchaToken, preloadRecaptcha } from '../utils/recaptcha';
 
 const ForgotPassword = () => {
   const { settings } = useSettings();
@@ -11,58 +12,11 @@ const ForgotPassword = () => {
   const [loading, setLoading] = useState(false);
   const [success, setSuccess] = useState(false);
   const [error, setError] = useState('');
-  const recaptchaSiteKey = process.env.REACT_APP_RECAPTCHA_SITE_KEY || '';
-  const recaptchaLoaded = useRef(false);
   // Navigate available if needed: const navigate = useNavigate();
 
-  // Load reCAPTCHA script
   useEffect(() => {
-    if (!recaptchaSiteKey || recaptchaSiteKey === '') {
-      return; // Skip if site key not set
-    }
-
-    if (recaptchaLoaded.current || window.grecaptcha) {
-      return; // Already loaded
-    }
-
-    const script = document.createElement('script');
-    script.src = `https://www.google.com/recaptcha/api.js?render=${recaptchaSiteKey}`;
-    script.async = true;
-    script.defer = true;
-    script.onload = () => {
-      recaptchaLoaded.current = true;
-      if (window.grecaptcha) {
-        window.grecaptcha.ready(() => {
-          console.log('✅ reCAPTCHA v3 loaded');
-        });
-      }
-    };
-    document.body.appendChild(script);
-
-    return () => {
-      // Cleanup if needed
-    };
-  }, [recaptchaSiteKey]);
-
-  // Execute reCAPTCHA and get token
-  const executeRecaptcha = async () => {
-    if (!recaptchaSiteKey || recaptchaSiteKey === '') {
-      return null; // Skip if site key not set
-    }
-
-    if (!window.grecaptcha || !window.grecaptcha.ready) {
-      console.warn('reCAPTCHA not loaded yet');
-      return null;
-    }
-
-    try {
-      const token = await window.grecaptcha.execute(recaptchaSiteKey, { action: 'forgot_password' });
-      return token;
-    } catch (error) {
-      console.error('reCAPTCHA execution error:', error);
-      return null;
-    }
-  };
+    preloadRecaptcha();
+  }, []);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -70,7 +24,7 @@ const ForgotPassword = () => {
 
     try {
       // Execute reCAPTCHA and get token
-      const recaptchaToken = await executeRecaptcha();
+      const recaptchaToken = await getRecaptchaToken('forgot_password');
       
       await api.post('/api/auth/forgot-password', { 
         email,
